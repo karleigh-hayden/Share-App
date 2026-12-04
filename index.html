@@ -79,6 +79,7 @@
       .row dt { grid-column: 1; grid-row: 1 / span 3; }
       .row dd { grid-column: 2; }
     }
+    select { font: inherit; min-height: 44px; max-width: 100%; padding: 0.4rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); }
   </style>
 </head>
 <body>
@@ -111,7 +112,18 @@
         <dl id="recent-list" hidden></dl>
         <p class="muted" id="recent-note">This is general information, not medical advice. Ask your care team what your results mean for you.</p>
       </section>
-
+      <section class="card" aria-labelledby="focus-title">
+        <h2 id="focus-title">Focus on a condition</h2>
+        <p class="muted">Pick one of your conditions to see general information and related results.</p>
+        <p>
+          <label for="focus-select">Condition</label><br>
+          <select id="focus-select"><option value="">Choose a condition</option></select>
+        </p>
+        <p id="focus-status" class="message" role="status"></p>
+        <p id="focus-about" class="message" hidden></p>
+        <dl id="focus-list" hidden></dl>
+        <p id="focus-note" class="muted" hidden>This is general information, not medical advice. Ask your care team what this means for you.</p>
+      </section>
       <section class="card" aria-labelledby="problems-title">
         <h2 id="problems-title">Problems</h2>
         <ul id="problems" class="items"></ul>
@@ -150,6 +162,7 @@
     var cameBackFromAuth = params.has("code") || params.has("error") || params.has("state");
     var summary = null;
     var signedIn = false;
+    var fhirClient = null;
 
     var LOINC = "http://loinc.org";
     var CODE = {
@@ -172,6 +185,7 @@
     FHIR.oauth2.ready()
       .then(function (client) {
         signedIn = true;
+        fhirClient = client;
         document.getElementById("loading").hidden = true;
         document.getElementById("record").hidden = false;
         // The Recent results search runs on its own so a failure there never hides the rest.
@@ -243,6 +257,7 @@
       fillList("medications", data.medications, medicationName);
       fillList("immunizations", data.immunizations, function (item) { return codeText(item.vaccineCode); });
       fillList("results", data.results, resultLine);
+      setupConditionFocus(data.problems);
     }
 
     function fillList(id, items, label) {
@@ -463,6 +478,166 @@
       status.textContent = "We couldn't load your recent results. Please try again in a moment.";
     }
 
+        // ---------- Condition focus ----------
+
+    // Fixed plain-language topics. "match" is a word to look for in the condition's name, "about" is the
+    // explanation, and "items" are the results shown for it (LOINC codes). No data is fetched for this list.
+    var CONDITION_TOPICS = [
+      {
+        match: /diabet|a1c|glucose/i,
+        about: "Diabetes affects how your body handles sugar (glucose) in the blood. Two common tests are A1c, which reflects your average blood sugar over about three months, and a glucose test, which shows your sugar level at the moment of the test.",
+        items: [
+          { label: "A1c", codes: ["4548-4", "17856-6"], why: "Your average blood sugar over about three months." },
+          { label: "Glucose", codes: ["2339-0", "2345-7", "15074-8"], why: "Your blood sugar at the time of the test." }
+        ]
+      },
+      {
+        match: /hypertens|blood pressure/i,
+        about: "High blood pressure means the force of blood against your artery walls is higher than it should be. It often has no symptoms, so regular readings matter.",
+        items: [
+          { label: "Blood pressure", bp: true, why: EXPLAIN.bp }
+        ]
+      },
+      {
+        match: /cholesterol|lipid/i,
+        about: "Cholesterol and other blood fats can build up in artery walls over time. A lipid panel measures several of them.",
+        items: [
+          { label: "HDL", codes: ["2085-9"], why: EXPLAIN.hdl },
+          { label: "LDL", codes: ["13457-7", "18262-6", "2089-1"], why: EXPLAIN.ldl },
+          { label: "Total cholesterol", codes: ["2093-3"], why: "All the cholesterol in your blood added together." },
+          { label: "Triglycerides", codes: ["2571-8"], why: "A type of fat in your blood. High levels can raise heart risk." }
+        ]
+      },
+      {
+        match: /obes|overweight|body mass/i,
+        about: "Weight and height are used to work out body mass index (BMI), one general screening number. It does not tell the whole story about your health on its own.",
+        items: [
+          { label: "Body mass index (BMI)", codes: ["39156-5"], why: "A number worked out from your weight and height." },
+          { label: "Weight", codes: ["29463-7"], why: "How much you weigh." },
+          { label: "Height", codes: ["8302-2"], why: EXPLAIN.height }
+        ]
+      }
+    ];
+
+    var focusRequest = 0;
+
+    // Reads the patient's Condition list (already loaded for the summary, field code.text or code.coding)
+    // and fills the drop-down with each condition name once. The student sees a list of their conditions.
+    function setupConditionFocus(conditions) {
+      var select = document.getElementById("focus-select");
+      var seen = {};
+      conditions.forEach(function (c) {
+        var name = codeText(c.code);
+        if (!name || seen[name]) return;
+        seen[name] = true;
+        var option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        select.appendChild(option);
+      });
+      if (select.options.length === 1) {
+        document.getElementById("focus-status").textContent = "No conditions are recorded for this patient.";
+        select.disabled = true;
+      }
+      select.addEventListener("change", function () { showConditionFocus(select.value); });
+    }
+
+    // Runs when the patient picks a condition. Finds the matching topic, shows its explanation, then
+    // loads the related results. The student sees the explanation, then rows with values or "Not recorded".
+    function showConditionFocus(name) {
+      var status = document.getElementById("focus-status");
+      var about = document.getElementById("focus-about");
+      var list = document.getElementById("focus-list");
+      var note = document.getElementById("focus-note");
+      var mine = ++focusRequest;
+      list.textContent = "";
+      list.hidden = true;
+      about.hidden = true;
+      note.hidden = true;
+      status.hidden = false;
+      status.className = "message";
+      status.setAttribute("role", "status");
+      if (!name) { status.textContent = ""; return; }
+
+      var topic = CONDITION_TOPICS.filter(function (t) { return t.match.test(name); })[0];
+      if (!topic) {
+        status.textContent = "We do not have a plain-language note for this condition yet. Your care team can explain it.";
+        return;
+      }
+      about.textContent = topic.about;
+      about.hidden = false;
+      note.hidden = false;
+      status.textContent = "Loading related results…";
+      loadFocusResults(topic).then(function (observations) {
+        if (mine !== focusRequest) return;
+        renderFocusResults(topic, observations);
+      }).catch(function (err) {
+        if (mine !== focusRequest) return;
+        console.error("Condition focus search failed", err);
+        status.className = "error";
+        status.setAttribute("role", "alert");
+        status.textContent = "We couldn't load results for this condition. Please try again in a moment.";
+      });
+    }
+
+    // Requests Observation?patient=<id>&code=... using the patient id from the signed-in client and the
+    // LOINC codes of the picked topic. Reads Bundle.entry[].resource. Returns a list of Observations.
+    function loadFocusResults(topic) {
+      var codes = [];
+      topic.items.forEach(function (item) {
+        (item.bp ? [CODE.bpPanel, CODE.systolic, CODE.diastolic] : item.codes).forEach(function (c) {
+          codes.push(LOINC + "|" + c);
+        });
+      });
+      var url = "Observation?patient=" + encodeURIComponent(fhirClient.patient.id) +
+                "&code=" + encodeURIComponent(codes.join(",")) + "&_count=100";
+      return fhirClient.request(url).then(function (bundle) {
+        var entries = (bundle && bundle.entry) || [];
+        return entries.map(function (e) { return e.resource; })
+          .filter(function (r) { return r && r.resourceType === "Observation"; });
+      });
+    }
+
+    // Shows the latest value (number + unit, valueQuantity) and date for each result of the topic.
+    // If none exist, the student sees a "no matching results" message instead of empty rows.
+    function renderFocusResults(topic, observations) {
+      var status = document.getElementById("focus-status");
+      var list = document.getElementById("focus-list");
+      var anyFound = false;
+      list.textContent = "";
+      topic.items.forEach(function (item) {
+        var text = "";
+        var dateStr = "";
+        if (item.bp) {
+          var bp = readBloodPressure(observations);
+          text = bp.text;
+          dateStr = bp.date;
+        } else {
+          var latest = mostRecent(observations.filter(function (o) {
+            return item.codes.some(function (c) { return hasCode(o, c); });
+          }));
+          if (latest) {
+            text = quantityText(latest.valueQuantity);
+            dateStr = observationDate(latest);
+          }
+        }
+        if (text) {
+          anyFound = true;
+          var when = formatFhirDate(dateStr);
+          addRow(list, item.label, text, when ? "Measured " + when : "", "value", item.why);
+        } else {
+          addRow(list, item.label, "Not recorded", "", "value not-recorded", item.why);
+        }
+      });
+      if (!anyFound) {
+        status.textContent = "No matching results are recorded for this condition.";
+        list.hidden = true;
+        return;
+      }
+      status.hidden = true;
+      list.hidden = false;
+    }
+    
     // ---------- SMART Health Link (unchanged from the update) ----------
 
     // SMART Health Link: encrypt the IPS, host it on the public SHL demo API,
