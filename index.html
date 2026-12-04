@@ -42,6 +42,7 @@
     dd { margin: 0; }
     .value { font-size: 1.25rem; font-weight: 600; }
     .when { color: var(--muted); font-size: 0.95rem; }
+    .explain { margin-top: 0.35rem; font-size: 0.95rem; }
     .not-recorded { font-weight: 400; font-style: italic; color: var(--muted); }
     .message { margin: 0; }
     .muted { color: var(--muted); }
@@ -75,7 +76,7 @@
     [hidden] { display: none !important; }
     @media (min-width: 34rem) {
       .row { display: grid; grid-template-columns: 9rem 1fr; column-gap: 1rem; }
-      .row dt { grid-column: 1; grid-row: 1 / span 2; }
+      .row dt { grid-column: 1; grid-row: 1 / span 3; }
       .row dd { grid-column: 2; }
     }
   </style>
@@ -108,6 +109,7 @@
         <h2 id="recent-title">Recent results</h2>
         <p id="recent-status" class="message" role="status">Loading your results…</p>
         <dl id="recent-list" hidden></dl>
+        <p class="muted" id="recent-note">This is general information, not medical advice. Ask your care team what your results mean for you.</p>
       </section>
 
       <section class="card" aria-labelledby="problems-title">
@@ -157,6 +159,14 @@
       diastolic: "8462-4",
       hdl: "2085-9",
       ldl: "13457-7"
+    };    
+    // Plain-language explanations shown under each recent result. Fixed text written in the page,
+    // so nothing is fetched. The student sees one short explanation under Height, Blood pressure, HDL, and LDL.
+    var EXPLAIN = {
+      height: "How tall you are. Providers record it to track growth and to help work out things like medicine doses and BMI.",
+      bp: "The force of blood pushing on your artery walls. The top number (systolic) is the pressure when your heart beats. The bottom number (diastolic) is the pressure between beats. Doctors look at both over time, not just one reading.",
+      hdl: "Often called \"good\" cholesterol. It helps carry extra cholesterol out of your blood. Higher is generally considered better for heart health.",
+      ldl: "Often called \"bad\" cholesterol. Too much can build up in artery walls over time. Lower is generally better, and the right target depends on your overall health."
     };
 
     FHIR.oauth2.ready()
@@ -253,8 +263,9 @@
 
     // ---------- NEW: identity and Recent results ----------
 
-    // Adds one label/value row to a <dl>. Uses textContent so server data is never treated as HTML.
-    function addRow(list, label, valueText, whenText, valueClass) {
+    // Adds one label/value row to a <dl>: the label, the value, an optional date line, and an optional
+    // plain-language explanation. Uses textContent so server data is never treated as HTML.
+    function addRow(list, label, valueText, whenText, valueClass, explainText) {
       var row = document.createElement("div");
       row.className = "row";
       var dt = document.createElement("dt");
@@ -269,6 +280,12 @@
         when.className = "when";
         when.textContent = whenText;
         row.appendChild(when);
+      }
+      if (explainText) {
+        var why = document.createElement("dd");
+        why.className = "explain";
+        why.textContent = explainText;
+        row.appendChild(why);
       }
       list.appendChild(row);
     }
@@ -420,16 +437,16 @@
       }
 
       [
-        { label: "Height", r: readSimple(observations, CODE.height) },
-        { label: "Blood pressure", r: readBloodPressure(observations) },
-        { label: "HDL", r: readSimple(observations, CODE.hdl) },
-        { label: "LDL", r: readSimple(observations, CODE.ldl) }
+        { label: "Height", r: readSimple(observations, CODE.height), why: EXPLAIN.height },
+        { label: "Blood pressure", r: readBloodPressure(observations), why: EXPLAIN.bp },
+        { label: "HDL", r: readSimple(observations, CODE.hdl), why: EXPLAIN.hdl },
+        { label: "LDL", r: readSimple(observations, CODE.ldl), why: EXPLAIN.ldl }
       ].forEach(function (row) {
         if (row.r.text) {
           var when = formatFhirDate(row.r.date);
-          addRow(list, row.label, row.r.text, when ? "Measured " + when : "", "value");
+          addRow(list, row.label, row.r.text, when ? "Measured " + when : "", "value", row.why);
         } else {
-          addRow(list, row.label, "Not recorded", "", "value not-recorded");
+          addRow(list, row.label, "Not recorded", "", "value not-recorded", row.why);
         }
       });
       status.hidden = true;
